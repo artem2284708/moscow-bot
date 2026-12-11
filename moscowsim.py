@@ -19,7 +19,7 @@ from telegram.ext import (
 )
 
 from http_client import create_https_session
-from site_parser import BASE_URL, RESULTS_HOST, bonus_message, normalize, parse_result_links, with_page
+from site_parser import BASE_URL, RESULTS_HOST, bonus_message, bonus_schedule, normalize, parse_result_links, with_page
 
 from geocode import (
     fetch_track_routes,
@@ -405,6 +405,23 @@ def format_sector_delta(delta: Optional[float]) -> str:
     sign = "+" if delta > 0 else ""
     return f"{sign}{delta:.2f} сек"
 
+
+def get_bonus_report():
+    """Read the current bonus venues and the notice shown in the player report."""
+    response = get_cached_or_fetch(START_URL, ttl=0)
+    if response is None:
+        return [], "Не удалось загрузить бонусные площадки."
+    today, days, bonuses = bonus_schedule(response.text)
+    if days is not None and today not in days:
+        return [], "Сегодня соревнования не проводятся по опубликованному графику."
+    if bonuses is None:
+        return [], "Не удалось распознать бонусные площадки на сайте."
+    if not bonuses:
+        return [], "На сайте указано, что бонусных площадок нет."
+    notice = "Не удалось подтвердить расписание на сегодня. Ниже список с сайта." if days is None else ""
+    return [name for name, _ in bonuses], notice
+
+
 def format_stats_message(
     my_time: str,
     last_name: str,
@@ -427,10 +444,28 @@ def format_stats_message(
 
     geo_point = resolve_user_geo(user_geo)
     track_names = list(recommendations.keys())
-    routes_by_track = {}
-    if geo_point and track_names:
-        routes_by_track = fetch_track_routes(geo_point, track_names)
-        nearest = nearest_tracks(geo_point, track_names, limit=3)
+    bonus_names, bonus_notice = get_bonus_report()
+    route_names = list(dict.fromkeys([*track_names, *bonus_names]))
+    routes_by_track = fetch_track_routes(geo_point, route_names) if geo_point and route_names else {}
+
+    heading = "БОНУСНЫЕ ПЛОЩАДКИ" if bonus_notice else "БОНУСНЫЕ ПЛОЩАДКИ СЕГОДНЯ"
+    message += f"🎁 *{heading}*\n"
+    if bonus_notice:
+        message += f"{bonus_notice}\n"
+    for track in bonus_names:
+        name_link = format_track_name_link(track, geo_point)
+        route = routes_by_track.get(track)
+        if route:
+            detail = f" — *{format_route_label(route)}*"
+        elif geo_point:
+            detail = " — время на машине недоступно"
+        else:
+            detail = ""
+        message += f"   • {name_link}{detail}\n"
+    message += "\n"
+
+    if geo_point and route_names:
+        nearest = nearest_tracks(geo_point, route_names, limit=3)
         if nearest:
             message += "📍 *БЛИЖАЙШИЕ ЛОКАЦИИ*\n"
             for i, (track, route) in enumerate(nearest, 1):
@@ -438,9 +473,9 @@ def format_stats_message(
                 message += f"   {i}. {track_short} — *{format_route_label(route)}*\n"
             message += "\n"
         driving_count = sum(route.duration_min is not None for route in routes_by_track.values())
-        if driving_count < len(track_names):
-            message += f"⚠️ Время на машине доступно для {driving_count} из {len(track_names)} локаций.\n\n"
-    elif track_names:
+        if driving_count < len(route_names):
+            message += f"⚠️ Время на машине доступно для {driving_count} из {len(route_names)} локаций.\n\n"
+    elif route_names:
         message += "📍 Для расчёта времени на машине отправьте геопозицию или задайте адрес через /location.\n\n"
 
     message += "────────────────────" + "\n\n"

@@ -10,7 +10,7 @@ from bs4 import BeautifulSoup
 
 import geocode
 import moscowsim as bot
-from site_parser import bonus_message, competition_days, parse_bonus_locations, parse_result_links, with_page
+from site_parser import bonus_message, bonus_schedule, competition_days, parse_bonus_locations, parse_result_links, with_page
 
 # Reproduces the observed page's headings, links and calendar, not downloaded HTML.
 HOME = """<html>
@@ -188,10 +188,33 @@ class LeaderboardTest(unittest.TestCase):
     def test_reports_split_to_fit_telegram(self):
         data = {"top_times": ["1:18.000", "1:19.000", "1:20.000"], "faster_count": 4}
         recs = {f"Тестовая локация {i}": data for i in range(20)}
-        chunks = bot.format_stats_message("1:21.000", "Тестов", recs, bot.calculate_stats("1:21.000", recs))
+        with patch.object(bot, "get_bonus_report", return_value=([], "Сегодня бонусных площадок нет.")):
+            chunks = bot.format_stats_message("1:21.000", "Тестов", recs, bot.calculate_stats("1:21.000", recs))
         self.assertGreater(len(chunks), 1)
         self.assertTrue(all(len(part.encode("utf-16-le")) // 2 <= 3800 for part in chunks))
         self.assertEqual(sum(part.count("Среднее время подиума") for part in chunks), 20)
+
+    def test_player_report_shows_bonus_routes_above_nearest_locations(self):
+        routes = {"Грекова": geocode.RouteInfo(16.8, 24), "Ореховый бульвар": geocode.RouteInfo(22.1, 30)}
+        active_day = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        with (
+            patch.object(bot, "get_cached_or_fetch", return_value=response(HOME)) as fetch,
+            patch.object(bot, "bonus_schedule", side_effect=lambda html: bonus_schedule(html, active_day)),
+            patch.object(bot, "fetch_track_routes", return_value=routes),
+            patch.object(bot, "nearest_tracks", return_value=list(routes.items())),
+        ):
+            message = bot.format_stats_message(
+                "1:21.000", "Тестов", {"Грекова": {}}, {}, user_geo={"lat": 55.7558, "lon": 37.6176},
+            )[0]
+            fetch.assert_called_once_with(bot.START_URL, ttl=0)
+
+        bonus_block, nearest_block = message.split("БЛИЖАЙШИЕ ЛОКАЦИИ", 1)
+        self.assertIn("БОНУСНЫЕ ПЛОЩАДКИ СЕГОДНЯ", bonus_block)
+        self.assertIn("Грекова", bonus_block)
+        self.assertIn("🚗 24 мин", bonus_block)
+        self.assertIn("Ореховый бульвар", bonus_block)
+        self.assertIn("🚗 30 мин", bonus_block)
+        self.assertIn("Грекова", nearest_block)
 
 
 class GeoTest(unittest.TestCase):

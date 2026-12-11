@@ -129,18 +129,24 @@ def parse_bonus_locations(soup):
     return [(name, link) for _, name, link in sorted(found)] or None
 
 
-def bonus_message(html, now=None, *, describe_routes=None):
-    """Format the live homepage information for the competition's Moscow date."""
+def bonus_schedule(html, now=None):
+    """Return the Moscow date, the published calendar and applicable bonus venues."""
     today = (now or datetime.now(MOSCOW)).astimezone(MOSCOW).date()
     soup = BeautifulSoup(html, "html.parser")
     days = competition_days(soup)
+    venues = [] if days is not None and today not in days else parse_bonus_locations(soup)
+    return today, days, venues
+
+
+def bonus_message(html, now=None, *, describe_routes=None):
+    """Format the live homepage information for the competition's Moscow date."""
+    today, days, bonuses = bonus_schedule(html, now)
     header = f"🎁 Бонусные площадки — {today:%d.%m.%Y} (МСК)"
     source = f"\n\nИсточник: {BASE_URL}"
     if days is not None and today not in days:
         next_day = min((day for day in days if day > today), default=None)
         upcoming = f"\nБлижайший день соревнований: {next_day:%d.%m.%Y}." if next_day else ""
         return header + "\nСегодня соревнования не проводятся по опубликованному графику." + upcoming + source
-    bonuses = parse_bonus_locations(soup)
     if bonuses is None:
         return header + "\nНе удалось распознать бонусные площадки на сайте. Проверьте источник." + source
     if not bonuses:
