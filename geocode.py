@@ -8,17 +8,30 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
+from telegram.helpers import escape_markdown
+
 import requests
 
 logger = logging.getLogger(__name__)
 
 TRACKS_GEO_PATH = Path(__file__).with_name("tracks_geo.json")
+# Address fallbacks for a missing or renamed entry in the venue catalogue.
+VENUE_ADDRESSES = {
+    "Ключевая": "Ключевая улица, 22к1",
+    "Мичуриский, Олимпийская деревня": "Мичуринский проспект, Олимпийская деревня, 4",
+    "Мичуринский, Олимпийская деревня": "Мичуринский проспект, Олимпийская деревня, 4",
+    "Перерва": "улица Перерва, 52",
+    "Стартовая": "Стартовая улица, 12",
+    "Городецкая": "Городецкая улица, 1",
+    "Ореховый бульвар": "Ореховый бульвар, 24с1",
+    "Парк «Бригантина»": "Коптевский бульвар, 18",
+}
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_TABLE_URL = "https://router.project-osrm.org/table/v1/driving"
 GEOCODE_SESSION = requests.Session()
 GEOCODE_SESSION.headers.update({"User-Agent": "moscow_bot/1.0"})
 ROUTE_CACHE_TTL = 300
-_route_cache: Dict[Tuple[float, float], Tuple[datetime, Dict[str, "RouteInfo"]]] = {}
+_route_cache: Dict[tuple, Tuple[datetime, Dict[str, "RouteInfo"]]] = {}
 
 
 @dataclass(frozen=True)
@@ -37,7 +50,14 @@ class RouteInfo:
 def load_tracks_geo() -> Dict[str, Dict[str, Any]]:
     """Load full track metadata from tracks_geo.json."""
     with TRACKS_GEO_PATH.open(encoding="utf-8") as f:
-        return json.load(f)
+        tracks = json.load(f)
+    # Current season uses a longer name for the same Kurkino festival venue.
+    if "Соколово-Мещерская" in tracks:
+        tracks.setdefault("Соколово-Мещерская/Юровская", tracks["Соколово-Мещерская"])
+    # The current leaderboard misspells Мичуринский as Мичуриский.
+    if "Мичуриский, Олимпийская деревня" in tracks:
+        tracks.setdefault("Мичуринский, Олимпийская деревня", tracks["Мичуриский, Олимпийская деревня"])
+    return tracks
 
 
 def load_track_coords() -> Dict[str, GeoPoint]:
@@ -75,10 +95,12 @@ def format_track_name_link(
         label = label[: max_len - 3] + "..."
 
     if not meta:
-        return f"`{label}`"
+        address = VENUE_ADDRESSES.get(track_name, f"фестивальная площадка Московские сезоны, {track_name}")
+        query = quote(f"Москва, {address}")
+        return f"[{escape_markdown(label)}](https://yandex.ru/maps/?text={query})"
 
     url = yandex_drive_url(meta["lat"], meta["lon"], user_geo)
-    return f"[{label}]({url})"
+    return f"[{escape_markdown(label)}]({url})"
 
 
 def haversine_km(a: GeoPoint, b: GeoPoint) -> float:
@@ -117,7 +139,7 @@ def format_route_label(route: Optional[RouteInfo]) -> str:
         return "—"
     if route.duration_min is not None:
         return f"{format_distance_km(route.distance_km)} · 🚗 {format_drive_time(route.duration_min)}"
-    return format_distance_km(route.distance_km)
+    return f"{format_distance_km(route.distance_km)} по прямой"
 
 
 def geocode_query(query: str) -> Optional[GeoPoint]:
@@ -200,14 +222,14 @@ def fetch_track_routes(
     track_coords: Optional[Dict[str, GeoPoint]] = None,
 ) -> Dict[str, RouteInfo]:
     """Driving distance and duration from user to each track via OSRM."""
-    cache_key = _route_cache_key(user_geo)
+    coords = track_coords if track_coords is not None else load_track_coords()
+    resolved = [(name, coords[name]) for name in track_names if name in coords]
+    cache_key = _route_cache_key(user_geo) + (tuple(sorted((name, point.lat, point.lon) for name, point in resolved)),)
     now = datetime.now()
     cached = _route_cache.get(cache_key)
     if cached and (now - cached[0]).total_seconds() < ROUTE_CACHE_TTL:
         return {name: cached[1][name] for name in track_names if name in cached[1]}
 
-    coords = track_coords or load_track_coords()
-    resolved = [(name, coords[name]) for name in track_names if name in coords]
     if not resolved:
         return {}
 

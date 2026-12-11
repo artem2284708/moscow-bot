@@ -1,15 +1,23 @@
 import asyncio
 import logging
+import math
+import ssl
+import time
 import os
 import sys
 from typing import Dict, Any, Optional, Tuple, List
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import requests
 import numpy as np
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from truststore import SSLContext
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Location, LinkPreviewOptions
+from telegram.helpers import escape_markdown
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes, Defaults
+
+from site_parser import BASE_URL, RESULTS_HOST, bonus_message, normalize, parse_result_links, with_page
 
 from geocode import (
     fetch_track_routes,
@@ -27,6 +35,8 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     level=logging.INFO
 )
+# Telegram API request URLs contain the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 def load_env_file(path: str = ".env") -> None:
@@ -43,10 +53,6 @@ def load_env_file(path: str = ".env") -> None:
 load_env_file()
 # Конфигурация
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-if not BOT_TOKEN:
-    logger.error("BOT_TOKEN environment variable is not set")
-    sys.exit(1)
-BASE_URL = "https://moscowsim.ru"
 START_URL = BASE_URL
 
 # Хранилище состояний пользователей с временем создания
@@ -56,8 +62,23 @@ user_states: Dict[int, Dict[str, Any]] = {}
 cache = {}
 cache_ttl = 300  # 5 минут
 
-# Session
+class SystemTrustAdapter(HTTPAdapter):
+    """Verify MoscowSim HTTPS using the OS trust store by default."""
+
+    def __init__(self):
+        self.ssl_context = SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        super().__init__()
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host, tls = super().build_connection_pool_key_attributes(request, verify, cert)
+        if verify is True:
+            tls["ssl_context"] = self.ssl_context
+        return host, tls
+
+
 session = requests.Session()
+session.mount(BASE_URL, SystemTrustAdapter())
+session.mount(f"https://{RESULTS_HOST}/", SystemTrustAdapter())
 session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -66,17 +87,18 @@ session.headers.update({
 
 def get_cached_or_fetch(url: str, ttl: int = 300):
     """Get data from cache or fetch from URL"""
-    now = datetime.now()
+    now = time.monotonic()
     if url in cache:
         data, timestamp = cache[url]
-        if (now - timestamp).seconds < ttl:
+        if now - timestamp < ttl:
             return data
     
     try:
-        result = session.get(url)
-        cache[url] = (result, now)
+        result = session.get(url, timeout=(5, 20))
+        result.raise_for_status()
+        cache[url] = (result, time.monotonic())
         return result
-    except Exception as e:
+    except requests.RequestException as e:
         logger.error(f"Error fetching {url}: {e}")
         return None
 
@@ -84,38 +106,46 @@ def cleanup_old_states():
     """Remove old user states older than 30 minutes"""
     now = datetime.now()
     to_delete = [uid for uid, data in user_states.items() 
-                 if 'created_at' in data and (now - data['created_at']).seconds > 1800]
+                 if 'created_at' in data and (now - data['created_at']).total_seconds() > 1800]
     for uid in to_delete:
         del user_states[uid]
 
 def time_to_seconds(t: str) -> float:
-    """Convert time string 'm:ss.xxx' to seconds"""
+    """Convert a valid positive race time to seconds."""
     try:
         t = t.strip().replace(",", ".")
         if ":" in t:
-            m, s = t.split(":")
-            return int(m) * 60 + float(s)
+            m, sec = t.split(":")
+            seconds = float(sec)
+            if not 0 <= seconds < 60 or int(m) < 0:
+                return float("inf")
+            value = int(m) * 60 + seconds
         else:
-            return float(t)
-    except:
-        return float('inf')
+            value = float(t)
+        return value if math.isfinite(value) and value > 0 else float("inf")
+    except (ValueError, AttributeError, TypeError):
+        return float("inf")
+
 
 def parse_racetime_row(tr) -> Optional[Dict[str, Any]]:
-    """Parse sector times and best lap from a leaderboard row."""
-    if tr.select_one("span.badge"):
+    """Parse valid laps; class badges in the pilot cell are not penalties."""
+    # The desktop table gives the rank cell the racetime class as well.
+    cells = tr.select("td.racetime:not(.first)")
+    if len(cells) != 4:
         return None
-
-    cells = tr.find_all("td", class_="racetime text-end")
-    if len(cells) < 4:
-        return None
-
+    # Preserve exclusion of non-class status/penalty badges; category markers
+    # (now shown alongside names on the current overall board) are valid.
+    class_badges = {"про", "pro", "мастерс", "masters", "практик", "женский зачет"}
+    for badge in tr.select("span.badge"):
+        if any(cell in badge.parents for cell in cells):
+            return None
+        if normalize(badge.get_text(" ", strip=True)) not in class_badges:
+            return None
     sector_texts = [cell.get_text(strip=True) for cell in cells[:3]]
     lap_text = cells[-1].get_text(strip=True)
     lap_sec = time_to_seconds(lap_text)
-
-    if lap_sec == float('inf'):
+    if not math.isfinite(lap_sec):
         return None
-
     return {
         "lap": lap_text,
         "lap_sec": lap_sec,
@@ -123,27 +153,14 @@ def parse_racetime_row(tr) -> Optional[Dict[str, Any]]:
         "sector_secs": [time_to_seconds(s) for s in sector_texts],
     }
 
+
 def get_links():
-    """Get links and locations from main page"""
+    """Get the current overall result and matched venue links."""
     resp = get_cached_or_fetch(START_URL)
-    if not resp:
+    if resp is None:
         return [], []
-    
-    soup = BeautifulSoup(resp.text, "html.parser")
+    return parse_result_links(BeautifulSoup(resp.text, "html.parser"))
 
-    links = []
-    locations = []
-
-    for a in soup.select('.t-card__title a.t-card__link'):
-        href = a.get("href")
-        if not href:
-            continue
-        if "/clubs/" in href and "time-attack" in href:
-            full_url = href if href.startswith("http") else BASE_URL + href
-            links.append(full_url)
-            locations.append(a.get_text(strip=True))
-
-    return links, locations[1:]
 
 def get_max_pages(soup):
     """Extract the maximum page number from the paginator select element"""
@@ -165,82 +182,74 @@ def get_max_pages(soup):
     
     return 1
 
+class SourceUnavailableError(RuntimeError):
+    """The leaderboard is unavailable or no longer has the expected structure."""
+
+
+def leaderboard_rows(soup):
+    """Read the desktop table when mobile duplicates omit sector times."""
+    table = soup.select_one("table.table-desktop")
+    return (soup if table is None else table).select("tr[data-id]")
+
+
+def fetch_leaderboard_page(url):
+    response = get_cached_or_fetch(url)
+    if response is None:
+        raise SourceUnavailableError(f"Не удалось загрузить {url}")
+    soup = BeautifulSoup(response.text, "html.parser")
+    if not soup.find("table") or "лучший круг" not in soup.get_text(" ", strip=True).casefold():
+        raise SourceUnavailableError(f"Не распознана таблица результатов: {url}")
+    rows = leaderboard_rows(soup)
+    if rows and not any(len(row.select("td.racetime:not(.first)")) == 4 for row in rows):
+        raise SourceUnavailableError(f"Изменилась структура результатов: {url}")
+    return soup
+
+
 def find_users_by_last_name(last_name: str, base_url: str) -> list:
-    """Find all users with given last name across all pages"""
-    # Get first page to determine max pages
-    try:
-        first_page_url = base_url
-        if '?' in base_url:
-            first_page_url = f"{base_url}&page=1"
-        else:
-            first_page_url = f"{base_url}?page=1"
-        
-        resp = get_cached_or_fetch(first_page_url)
-        if not resp:
-            return []
-            
-        soup = BeautifulSoup(resp.text, "html.parser")
-        max_page = get_max_pages(soup)
-    except Exception as e:
-        logger.error(f"Error fetching first page: {e}")
-        max_page = 4
-    
+    """Find all users across pages, never reporting a partial search as complete."""
+    last_name = normalize(last_name)
+    first = fetch_leaderboard_page(with_page(base_url, 1))
+    max_page = get_max_pages(first)
     found_users = []
     seen_ids = set()
-    
     for page in range(1, max_page + 1):
-        if '?' in base_url:
-            url = f"{base_url}&page={page}"
-        else:
-            url = f"{base_url}?page={page}"
-
-        try:
-            resp = get_cached_or_fetch(url)
-            if not resp:
+        soup = first if page == 1 else fetch_leaderboard_page(with_page(base_url, page))
+        for tr in leaderboard_rows(soup):
+            name_cell = tr.select_one("td.first.nowrap")
+            if not name_cell:
                 continue
-                
-            soup = BeautifulSoup(resp.text, "html.parser")
-
-            for tr in soup.find_all("tr", {"data-id": True}):
-                name_cell = tr.find("td", class_="first nowrap")
-                if name_cell and name_cell.get_text(strip=True).lower().startswith(last_name.lower()):
-                    entry = parse_racetime_row(tr)
-                    if entry:
-                        full_name = name_cell.get_text(strip=True)
-                        tr_id = tr.get("data-id")
-                        
-                        if tr_id and tr_id not in seen_ids:
-                            found_users.append({
-                                'id': tr_id,
-                                'name': full_name,
-                                'time': entry['lap'],
-                                'page': page
-                            })
-                            seen_ids.add(tr_id)
-        except Exception as e:
-            logger.error(f"Error on page {page}: {e}")
-            continue
-    
+            full_name = " ".join(
+                text.strip() for text in name_cell.find_all(string=True)
+                if text.strip() and not text.find_parent(class_="badge")
+            )
+            if not normalize(full_name).startswith(last_name):
+                continue
+            entry = parse_racetime_row(tr)
+            tr_id = tr["data-id"]
+            if entry and tr_id not in seen_ids:
+                found_users.append({"id": tr_id, "name": full_name, "time": entry["lap"], "page": page})
+                seen_ids.add(tr_id)
     return found_users
 
-def parse_leaderboard_page(soup, my_tr_id: str, results: List, all_entries: List, seen_laps: set) -> Optional[Dict[str, Any]]:
+
+def parse_leaderboard_page(soup, my_tr_id: str, results: List, all_entries: List, seen_ids: set) -> Optional[Dict[str, Any]]:
     """Parse one leaderboard page into accumulated result lists."""
     my_entry = None
 
-    for tr in soup.find_all("tr", {"data-id": True}):
+    for tr in leaderboard_rows(soup):
         entry = parse_racetime_row(tr)
         if not entry:
             continue
 
-        all_entries.append(entry)
-
         data_id = tr.get("data-id")
+        if data_id in seen_ids:
+            continue
+        seen_ids.add(data_id)
+        all_entries.append(entry)
         if data_id == my_tr_id:
             my_entry = entry
 
-        if entry["lap"] not in seen_laps:
-            results.append(entry)
-            seen_laps.add(entry["lap"])
+        results.append(entry)
 
     return my_entry
 
@@ -253,44 +262,19 @@ def parse_leaderboard(
     results = []
     all_entries = []
     my_entry = None
-    seen_laps = set()
-    max_page = 1
-
-    try:
-        first_page_url = f"{url}&page=1" if "?" in url else f"{url}?page=1"
-        resp = get_cached_or_fetch(first_page_url)
-        if not resp:
-            return [], [], None
-
-        soup = BeautifulSoup(resp.text, "html.parser")
-        max_page = get_max_pages(soup)
-        page_my_entry = parse_leaderboard_page(soup, my_tr_id, results, all_entries, seen_laps)
+    seen_ids = set()
+    first = fetch_leaderboard_page(with_page(url, 1))
+    max_page = get_max_pages(first)
+    for page in range(1, max_page + 1):
+        soup = first if page == 1 else fetch_leaderboard_page(with_page(url, page))
+        page_my_entry = parse_leaderboard_page(soup, my_tr_id, results, all_entries, seen_ids)
         if page_my_entry:
             my_entry = page_my_entry
             if stop_at_user:
-                results.sort(key=lambda e: e["lap_sec"])
-                return results, all_entries, my_entry
-    except Exception as e:
-        logger.error(f"Error fetching first page of {url}: {e}")
-
-    for page in range(2, max_page + 1):
-        page_url = f"{url}&page={page}" if "?" in url else f"{url}?page={page}"
-        try:
-            resp = get_cached_or_fetch(page_url)
-            if not resp:
-                continue
-            soup = BeautifulSoup(resp.text, "html.parser")
-            page_my_entry = parse_leaderboard_page(soup, my_tr_id, results, all_entries, seen_laps)
-            if page_my_entry:
-                my_entry = page_my_entry
-                if stop_at_user:
-                    break
-        except Exception as e:
-            logger.error(f"Error on page {page} of {url}: {e}")
-            continue
-
+                break
     results.sort(key=lambda e: e["lap_sec"])
     return results, all_entries, my_entry
+
 
 def count_faster_than(entries: List[Dict[str, Any]], my_time_sec: float) -> int:
     """Count racers with a faster lap than the user's time."""
@@ -423,7 +407,8 @@ def calculate_sector_stats(recommendations: Dict) -> Dict:
                 continue
 
             for s_idx, label in enumerate(sector_labels):
-                results[position][label].append(my_sectors[s_idx] - rival_sectors[s_idx])
+                if math.isfinite(my_sectors[s_idx]) and math.isfinite(rival_sectors[s_idx]):
+                    results[position][label].append(my_sectors[s_idx] - rival_sectors[s_idx])
 
     sector_stats = {}
     for position in positions:
@@ -455,12 +440,12 @@ def format_stats_message(
     
     message = (
         "🏁 *ГОНОЧНАЯ СТАТИСТИКА* 🏁\n\n"
-        f"👤 *{last_name}:* `{my_time}`\n"
+        f"👤 *{escape_markdown(last_name)}:* `{my_time}`\n"
     )
 
     if overall_stats and overall_stats.get("position"):
         faster = overall_stats["faster_count"]
-        message += f"📈 Быстрее вас: *{faster}* \n\n"
+        message += f"📈 Быстрее вас: *{faster}* (все классы)\n\n"
 
     geo_point = resolve_user_geo(user_geo)
     track_names = list(recommendations.keys())
@@ -474,6 +459,8 @@ def format_stats_message(
                 track_short = format_track_name_link(track, geo_point, max_len=25)
                 message += f"   {i}. {track_short} — *{format_route_label(route)}*\n"
             message += "\n"
+        if len(routes_by_track) < len(track_names):
+            message += f"⚠️ Маршруты рассчитаны для {len(routes_by_track)} из {len(track_names)} локаций.\n\n"
 
     message += "────────────────────" + "\n\n"
 
@@ -489,7 +476,10 @@ def format_stats_message(
         data = stats.get(position, {})
 
         message += f"{medal} *{title}*\n"
-        message += f"   📊 Среднее отставание: {data.get('mean', 0):.2f} сек\n"
+        if data.get("easiest_locations"):
+            message += f"   📊 Среднее отставание: {data['mean']:.2f} сек\n"
+        else:
+            message += "   Пока недостаточно результатов для расчёта.\n"
 
         if sector_stats:
             sector_means = sector_stats.get(position, {})
@@ -523,7 +513,7 @@ def format_stats_message(
     message += "─" * 20 + "\n\n"
     message += "🏆 *ЛУЧШИЕ ВРЕМЕНА НА ЛОКАЦИЯХ* 🏆\n\n"
 
-    # Сортируем трассы по среднему времени (самые быстрые сначала)
+    # Сортируем локации по среднему времени (более слабый подиум сначала).
     tracks_with_avg = []
     for track, data in recommendations.items():
         top_times = data.get("top_times", [])
@@ -558,7 +548,24 @@ def format_stats_message(
         message += f"   📊 Среднее время подиума: `{avg_str}`\n"
         message += f"   🏎 Быстрее вас: *{faster_count}* \n\n"
     
-    return [message]  # Возвращаем список с одним сообщением для совместимости
+    return split_message(message)
+
+def split_message(message: str, limit: int = 3800) -> list[str]:
+    """Keep complete Markdown lines/venue paragraphs within Telegram's limit."""
+    chunks = []
+    current = ""
+    for paragraph in message.split("\n\n"):
+        candidate = current + "\n\n" + paragraph if current else paragraph
+        if len(candidate.encode("utf-16-le")) // 2 <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = paragraph
+    if current:
+        chunks.append(current)
+    return chunks
+
 
 async def send_long_message(update: Update, text_messages: list, reply_markup=None):
     """Отправляет длинное сообщение по частям с поддержкой Markdown"""
@@ -597,10 +604,9 @@ def get_refresh_keyboard(last_name: str = None, user_id: str = None) -> InlineKe
     """Create refresh button with user data"""
     keyboard = []
     
-    # Сохраняем данные пользователя в callback_data
-    if last_name and user_id:
-        callback_data = f"refresh_{last_name}_{user_id}"
-    else:
+    # Preserve per-report identity when it fits Telegram's callback-data limit.
+    callback_data = f"refresh_{last_name}_{user_id}" if last_name and user_id else "refresh"
+    if len(callback_data.encode("utf-8")) > 64:
         callback_data = "refresh"
     
     keyboard.append([InlineKeyboardButton("🔄 Обновить статистику", callback_data=callback_data)])
@@ -617,7 +623,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "ℹ️ Доступные команды:\n"
         "/start - Показать это сообщение\n"
         "/help - Помощь\n"
-        "/location - Указать адрес для расчёта расстояний"
+        "/location - Указать адрес для расчёта расстояний\n"
+        "/bonus - Бонусные площадки на сегодня"
     )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -631,8 +638,18 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "- /location <адрес> — например: /location метро Кузьминки\n"
         "- или отправь геопозицию через «Поделиться локацией»\n"
         "- в статистике показывается время в пути на машине\n\n"
+        "🎁 /bonus — бонусные площадки на сегодня (по МСК)\n"
         "Также можно использовать /start для повторного приветствия"
     )
+
+async def bonus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Fetch published bonuses afresh, even just after the date changes."""
+    resp = await asyncio.to_thread(get_cached_or_fetch, START_URL, 0)
+    if resp is None:
+        await update.message.reply_text("❌ Не удалось загрузить актуальные бонусные площадки. Попробуйте позже.")
+        return
+    await update.message.reply_text(bonus_message(resp.text), link_preview_options=NO_LINK_PREVIEW)
+
 
 def save_user_geo(context: ContextTypes.DEFAULT_TYPE, lat: float, lon: float, label: Optional[str] = None) -> None:
     context.user_data["geo"] = {"lat": lat, "lon": lon, "label": label}
@@ -650,7 +667,7 @@ async def location_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     searching_msg = await update.message.reply_text(f"🔍 Ищу координаты для «{query}»...")
-    point = geocode_query(f"{query}, Москва, Россия" if "моск" not in query.lower() else query)
+    point = await asyncio.to_thread(geocode_query, f"{query}, Москва, Россия" if "моск" not in query.lower() else query)
     if not point:
         await searching_msg.edit_text("❌ Адрес не найден. Попробуй уточнить запрос.")
         return
@@ -675,18 +692,23 @@ async def handle_last_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     last_name = update.message.text.strip()
     
-    if not last_name:
+    if not last_name or len(last_name) > 80:
         await update.message.reply_text("❌ Пожалуйста, введите корректную фамилию")
         return
     
     searching_msg = await update.message.reply_text(f"🔍 Ищу пользователей с фамилией '{last_name}'...")
     
-    links, _ = get_links()
+    links, _ = await asyncio.to_thread(get_links)
     if not links:
         await searching_msg.edit_text("❌ Не удалось получить данные с сайта")
         return
     
-    users = find_users_by_last_name(last_name.lower(), links[0])
+    try:
+        users = await asyncio.to_thread(find_users_by_last_name, last_name.lower(), links[0])
+    except SourceUnavailableError as e:
+        logger.warning("%s", e)
+        await searching_msg.edit_text("❌ Не удалось полностью загрузить результаты. Попробуйте позже.")
+        return
     
     if not users:
         await searching_msg.edit_text(f"❌ Пользователь с фамилией '{last_name}' не найден.")
@@ -703,7 +725,12 @@ async def handle_last_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status_msg = await update.message.reply_text("📊 Загружаю статистику...")
         
         # Get recommendations
-        my_time, my_entry, recommendations, overall_stats = get_recommendations(user['id'])
+        try:
+            my_time, my_entry, recommendations, overall_stats = await asyncio.to_thread(get_recommendations, user['id'])
+        except SourceUnavailableError as e:
+            logger.warning("%s", e)
+            await status_msg.edit_text("❌ Не удалось полностью загрузить результаты. Попробуйте обновить позже.")
+            return
         if not my_time:
             my_time = user['time']
         apply_faster_counts(time_to_seconds(my_time), overall_stats, recommendations)
@@ -711,7 +738,7 @@ async def handle_last_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if my_time and recommendations:
             stats = calculate_stats(my_time, recommendations)
             sector_stats = calculate_sector_stats(recommendations)
-            stats_messages = format_stats_message(
+            stats_messages = await asyncio.to_thread(format_stats_message,
                 my_time, user['name'], recommendations, stats, sector_stats, overall_stats,
                 context.user_data.get('geo'),
             )
@@ -754,17 +781,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle callback queries from inline keyboards."""
     query = update.callback_query
     user_id = query.from_user.id
+    cleanup_old_states()
     await query.answer()
     
     # Обработка кнопки обновления
     if query.data == "refresh" or query.data.startswith("refresh_"):
         # Извлекаем данные из callback_data
         if query.data.startswith("refresh_"):
-            parts = query.data.split("_")
-            if len(parts) >= 3:
-                last_name = parts[1]
-                user_id_selected = parts[2]
-                user_name = context.user_data.get('user_name', last_name)  # Получаем имя или используем фамилию
+            parts = query.data.removeprefix("refresh_").rsplit("_", 1)
+            if len(parts) == 2:
+                last_name, user_id_selected = parts
+                user_name = (
+                    context.user_data.get("user_name", last_name)
+                    if context.user_data.get("user_id") == user_id_selected else last_name
+                )
             else:
                 # Если данные не сохранились, используем сохраненные в context
                 last_name = context.user_data.get('last_name')
@@ -783,12 +813,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("🔄 Обновляю статистику...")
         
         # Получаем свежие данные
-        my_time, my_entry, recommendations, overall_stats = get_recommendations(user_id_selected)
+        cache.clear()
+        try:
+            my_time, my_entry, recommendations, overall_stats = await asyncio.to_thread(get_recommendations, user_id_selected)
+        except SourceUnavailableError as e:
+            logger.warning("%s", e)
+            await query.edit_message_text("❌ Не удалось полностью загрузить результаты. Попробуйте обновить позже.")
+            return
         
         if my_time and recommendations:
             stats = calculate_stats(my_time, recommendations)
             sector_stats = calculate_sector_stats(recommendations)
-            stats_messages = format_stats_message(
+            stats_messages = await asyncio.to_thread(format_stats_message,
                 my_time, user_name, recommendations, stats, sector_stats, overall_stats,
                 context.user_data.get('geo'),
             )
@@ -836,7 +872,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status_msg = await query.message.reply_text("📊 Загружаю статистику...")
         
         # Get recommendations
-        my_time, my_entry, recommendations, overall_stats = get_recommendations(selected_user['id'])
+        try:
+            my_time, my_entry, recommendations, overall_stats = await asyncio.to_thread(get_recommendations, selected_user['id'])
+        except SourceUnavailableError as e:
+            logger.warning("%s", e)
+            await status_msg.edit_text("❌ Не удалось полностью загрузить результаты. Попробуйте обновить позже.")
+            return
         if not my_time:
             my_time = selected_user['time']
         apply_faster_counts(time_to_seconds(my_time), overall_stats, recommendations)
@@ -844,7 +885,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if my_time and recommendations:
             stats = calculate_stats(my_time, recommendations)
             sector_stats = calculate_sector_stats(recommendations)
-            stats_messages = format_stats_message(
+            stats_messages = await asyncio.to_thread(format_stats_message,
                 my_time, selected_user['name'], recommendations, stats, sector_stats, overall_stats,
                 context.user_data.get('geo'),
             )
@@ -876,6 +917,9 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     """Start the bot."""
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN environment variable is not set")
+        sys.exit(1)
     # Create Application
     application = (
         Application.builder()
@@ -888,6 +932,7 @@ def main():
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("location", location_command))
+    application.add_handler(CommandHandler("bonus", bonus_command))
     application.add_handler(MessageHandler(filters.LOCATION, handle_location))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_last_name))
     application.add_handler(CallbackQueryHandler(handle_callback))

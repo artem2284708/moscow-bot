@@ -1,0 +1,154 @@
+"""Pure parsers for the public MoscowSim homepage."""
+import re
+from datetime import date, datetime, timedelta
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
+
+from bs4 import BeautifulSoup, Comment
+
+BASE_URL = "https://moscowsim.ru/"
+RESULTS_HOST = "www.moscowsim.ru"
+MOSCOW = ZoneInfo("Europe/Moscow")
+
+
+def normalize(text):
+    return " ".join(text.casefold().replace("ё", "е").split())
+
+
+def with_page(url, page):
+    """Replace (not append) the page parameter, preserving the other filters."""
+    parts = urlsplit(url)
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "page"]
+    return urlunsplit(parts._replace(query=urlencode(params + [("page", str(page))]), fragment=""))
+
+
+def parse_result_links(soup):
+    """Return overall result link followed by individual locations for the same stage."""
+    overall = None
+    candidates = []
+    for anchor in soup.select("a[href]"):
+        url = urljoin(BASE_URL, anchor["href"])
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or parts.netloc.lower() not in {"moscowsim.ru", RESULTS_HOST}:
+            continue
+        if not re.fullmatch(r"/clubs/\d+/time-attack/?", parts.path):
+            continue
+        params = dict(parse_qsl(parts.query, keep_blank_values=True))
+        name = anchor.get_text(" ", strip=True).strip(" →›")
+        if not name or not re.search(r"\w", name):
+            continue
+        # The homepage can publish HTTP and relative links. The results app uses HTTPS on www.
+        result_url = with_page(parts._replace(scheme="https", netloc=RESULTS_HOST).geturl(), 1)
+        if params.get("club"):
+            candidates.append((name, result_url, parts.path, params.get("id"), params["club"]))
+        elif normalize(name) == "общие результаты":
+            overall = (name, result_url, parts.path, params.get("id"))
+        elif not overall and ("результат" in normalize(name) or "общий" in normalize(name)):
+            overall = (name, result_url, parts.path, params.get("id"))
+
+    if not overall:
+        return [], []
+    links, names = [overall[1]], []
+    seen = set()
+    for name, url, path, stage, club in candidates:
+        if (path, stage) != overall[2:] or club in seen:
+            continue
+        seen.add(club)
+        links.append(url)
+        names.append(name)
+    return links, names
+
+
+MONTHS = dict(zip(
+    "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(),
+    range(1, 13),
+))
+
+
+def competition_days(soup):
+    """Read the published Russian date ranges. Return None if the format is unknown."""
+    text = normalize(soup.get_text(" ", strip=True))
+    match = re.search(
+        r"дни работы\s*:\s*([\d\s,–—-]+)\s+(" + "|".join(MONTHS) + r")\s+(\d{4})",
+        text,
+    )
+    if not match:
+        return None
+    ranges, month, year = match.groups()
+    days = set()
+    try:
+        for item in ranges.strip().split(","):
+            endpoints = re.split(r"\s*[-–—]\s*", item.strip())
+            first, last = int(endpoints[0]), int(endpoints[-1])
+            if len(endpoints) > 2 or first > last:
+                return None
+            days.update(date(int(year), MONTHS[month], day) for day in range(first, last + 1))
+    except ValueError:
+        return None
+    return days or None
+
+
+def parse_bonus_locations(soup):
+    """Extract venue names ONLY from the bonus block, matching current result cards.
+
+    The Tilda block may use plain text, links or nested spans/strong tags.
+    None means the block cannot be parsed, not that there are no bonus venues.
+    """
+    nodes = [
+        str(node).strip()
+        for node in soup.find_all(string=True)
+        if not isinstance(node, Comment)
+        and node.parent.name not in {"script", "style", "noscript", "template"} and str(node).strip()
+    ]
+    flattened = normalize(" ".join(nodes))
+    heading = re.search(r"\bбонусные\s+площадки\b", flattened)
+    if not heading:
+        return None
+    remainder = flattened[heading.end():]
+    boundary = re.search(
+        r"\b(?:на\s+указанных|статус\s+бонусной|победители\s+и|призеры\s+забирают|общие\s+результаты)\b",
+        remainder,
+    )
+    if not boundary:
+        return None
+    block = remainder[:boundary.start()]
+    if re.search(r"\b(?:нет|отсутствуют|не\s+предусмотрены)\b", block):
+        return []
+    links, names = parse_result_links(soup)
+    found = []
+    unmatched = block
+    for name, link in zip(names, links[1:]):
+        pattern = r"(?<!\w)" + re.escape(normalize(name)) + r"(?!\w)"
+        match = re.search(pattern, block)
+        if match:
+            found.append((match.start(), name, link))
+            unmatched = re.sub(pattern, "", unmatched)
+    if re.search(r"[а-яa-z0-9]", unmatched):
+        # Do not silently drop a newly published venue we cannot identify.
+        return None
+    return [(name, link) for _, name, link in sorted(found)] or None
+
+
+def bonus_message(html, now=None):
+    """Format the live homepage information for the competition's Moscow date."""
+    today = (now or datetime.now(MOSCOW)).astimezone(MOSCOW).date()
+    soup = BeautifulSoup(html, "html.parser")
+    days = competition_days(soup)
+    header = f"🎁 Бонусные площадки — {today:%d.%m.%Y} (МСК)"
+    source = f"\n\nИсточник: {BASE_URL}"
+    if days is not None and today not in days:
+        next_day = min((day for day in days if day > today), default=None)
+        upcoming = f"\nБлижайший день соревнований: {next_day:%d.%m.%Y}." if next_day else ""
+        return header + "\nСегодня соревнования не проводятся по опубликованному графику." + upcoming + source
+    bonuses = parse_bonus_locations(soup)
+    if bonuses is None:
+        return header + "\nНе удалось распознать бонусные площадки на сайте. Проверьте источник." + source
+    if not bonuses:
+        return header + "\nНа сайте указано, что бонусных площадок нет." + source
+    if days is None:
+        header += "\n⚠️ Не удалось подтвердить расписание на сегодня. Ниже текущий список сайта."
+    lines = [header, ""]
+    for number, (name, link) in enumerate(bonuses, 1):
+        lines.append(f"{number}. {name}\n{link}")
+    lines.append("\nСписок опубликован на сайте; статус площадок может измениться.")
+    return "\n".join(lines) + source

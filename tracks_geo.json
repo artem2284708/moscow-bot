@@ -89,5 +89,75 @@
     "address": "Улица Грекова вл. 3ж",
     "yandex_query": "Трассы Московские сезоны Грекова",
     "yandex_name": "Фестивальная площадка Московские сезоны на улице Грекова"
+  },
+  "Ключевая": {
+    "lat": 55.632881,
+    "lon": 37.764558,
+    "address": "Ключевая улица, вл. 22, корп. 1",
+    "yandex_query": "Фестивальная площадка Московские сезоны на Ключевой улице",
+    "yandex_name": "Фестивальная площадка Московские сезоны на Ключевой улице",
+    "coordinate_source": "https://telegra.ph/Gde-vstrechaemsya-07-13",
+    "coordinate_reference": "https://yandex.ru/maps/-/CDSKv43e",
+    "coordinate_kind": "festival_venue"
+  },
+  "Мичуриский, Олимпийская деревня": {
+    "lat": 55.674372,
+    "lon": 37.470159,
+    "address": "Мичуринский проспект, Олимпийская деревня, вл. 4",
+    "yandex_query": "Фестивальная площадка на Мичуринском проспекте",
+    "yandex_name": "Фестивальная площадка на Мичуринском проспекте",
+    "coordinate_source": "https://telegra.ph/Gde-vstrechaemsya-07-13",
+    "coordinate_reference": "https://yandex.ru/maps/-/CDGyaD5w",
+    "coordinate_kind": "festival_venue"
+  },
+  "Перерва": {
+    "lat": 55.657897,
+    "lon": 37.745078,
+    "address": "Улица Перерва, вл. 52",
+    "yandex_query": "Фестивальная площадка Московские сезоны на улице Перерва",
+    "yandex_name": "Фестивальная площадка Московские сезоны на улице Перерва",
+    "coordinate_source": "https://telegra.ph/Gde-vstrechaemsya-07-13",
+    "coordinate_reference": "https://yandex.ru/maps/-/CDSKvMy-",
+    "coordinate_kind": "festival_venue"
+  },
+  "Стартовая": {
+    "lat": 55.887968,
+    "lon": 37.699085,
+    "address": "Стартовая улица, вл. 12",
+    "yandex_query": "Фестивальная площадка Московские сезоны на улице Стартовая",
+    "yandex_name": "Фестивальная площадка Московские сезоны на улице Стартовая",
+    "coordinate_source": "https://yandex.com/maps/213/moscow/house/startovaya_ulitsa_vl12/Z04YcA5pSU0CQFtvfXR5dnVlbA%3D%3D/inside/",
+    "coordinate_reference": "https://padelslot.ru/clubs/moscow-moskovskie-sezony-na-startovoy/",
+    "coordinate_kind": "festival_venue"
+  },
+  "Городецкая": {
+    "lat": 55.743617,
+    "lon": 37.8649,
+    "address": "Городецкая улица, вл. 1",
+    "yandex_query": "Фестивальная площадка Московские сезоны на улице Городецкая",
+    "yandex_name": "Фестивальная площадка Московские сезоны на улице Городецкая",
+    "coordinate_source": "https://telegra.ph/Gde-vstrechaemsya-07-13",
+    "coordinate_reference": "https://yandex.ru/maps/-/CDCLYOIX",
+    "coordinate_kind": "festival_venue"
+  },
+  "Ореховый бульвар": {
+    "lat": 55.613752,
+    "lon": 37.743959,
+    "address": "Ореховый бульвар, вл. 24, стр. 1",
+    "yandex_query": "Фестивальная площадка Московские сезоны на Ореховом бульваре",
+    "yandex_name": "Фестивальная площадка Московские сезоны на Ореховом бульваре",
+    "coordinate_source": "https://telegra.ph/Gde-vstrechaemsya-07-13",
+    "coordinate_reference": "https://yandex.ru/maps/-/CDSKvUzc",
+    "coordinate_kind": "festival_venue"
+  },
+  "Парк «Бригантина»": {
+    "lat": 55.831852,
+    "lon": 37.523724,
+    "address": "Коптевский бульвар, вл. 18, парк «Бригантина»",
+    "yandex_query": "Фестивальная площадка Московские сезоны в парке «Бригантина»",
+    "yandex_name": "Фестивальная площадка Московские сезоны в парке «Бригантина»",
+    "coordinate_source": "https://telegra.ph/Gde-vstrechaemsya-07-13",
+    "coordinate_reference": "https://yandex.ru/maps/-/CDCLU63Q",
+    "coordinate_kind": "festival_venue"
   }
 }
