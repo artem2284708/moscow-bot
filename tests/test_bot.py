@@ -102,8 +102,7 @@ class SiteParserTest(unittest.TestCase):
 
 class LeaderboardTest(unittest.TestCase):
     def test_desktop_ranking_and_mobile_duplicate(self):
-        desktop_row = row("1", "<span>Семёнов Артём</span>", "01:18.724",
-                          s1="39.470", badge='<span class="badge">ПРО</span>')
+        desktop_row = row("1", "<span>Семёнов Артём</span>", "01:18.724", s1="39.470")
         desktop_row = desktop_row.replace('<td class="nowrap first">', '<td class="first racetime text-end">1</td><td class="nowrap first">')
         mobile = '<table><tr data-id="1"><td class="first racetime">1</td><td class="first nowrap">Семёнов Артём</td><td class="racetime">01:18.724</td></tr></table>'
         html = mobile + leaderboard(desktop_row).replace("<table>", '<table class="table-desktop">')
@@ -115,8 +114,8 @@ class LeaderboardTest(unittest.TestCase):
         self.assertEqual(mine["sector_secs"], [39.470, 25.0, 13.0])
         self.assertAlmostEqual(mine["lap_sec"], 78.724)
 
-    def test_category_badges_missing_sectors_and_lap_parse(self):
-        html = row("1", "Иванов", "01:18.724", s1="-", badge='<span class="badge">ПРО</span>')
+    def test_missing_sectors_and_lap_parse(self):
+        html = row("1", "Иванов", "01:18.724", s1="-")
         result = bot.parse_racetime_row(BeautifulSoup(html, "html.parser").tr)
         self.assertAlmostEqual(result["lap_sec"], 78.724)
         self.assertEqual(result["sector_secs"][0], float("inf"))
@@ -135,8 +134,13 @@ class LeaderboardTest(unittest.TestCase):
 
     def test_search_and_rank_through_page_two(self):
         pages = {
-            "1": leaderboard(row("1", "Петров", "1:18.000"), page_count=2),
-            "2": leaderboard(row("2", "Тестов Артём", "1:19.000", badge='<span class="badge">ПРО</span>'), page_count=2),
+            "1": leaderboard(
+                row("1", "Петров", "1:18.000"),
+                row("3", "Тестов Иван", "1:17.000", badge='<span class="badge">ПРО</span>'),
+                row("4", "Тестов Пётр", "1:16.000", badge='<span class="badge">МАСТЕРС</span>'),
+                page_count=2,
+            ),
+            "2": leaderboard(row("2", "Тестов Артём", "1:19.000"), page_count=2),
         }
         def get(url):
             params = parse_qs(urlsplit(url).query)
@@ -144,8 +148,9 @@ class LeaderboardTest(unittest.TestCase):
             return response(pages[params["page"][0]])
         with patch.object(bot, "get_cached_or_fetch", side_effect=get) as fetch:
             url = "https://www.moscowsim.ru/clubs/106/time-attack?id=54&page=1"
-            self.assertEqual(bot.find_users_by_last_name("тестов", url)[0]["id"], "2")
+            self.assertEqual([pilot["id"] for pilot in bot.find_users_by_last_name("тестов", url)], ["2"])
             entries, _, me = bot.parse_leaderboard(url, "2")
+            self.assertEqual(len(entries), 2)
             self.assertEqual(bot.count_faster_than(entries, me["lap_sec"]), 1)
             self.assertEqual(fetch.call_count, 4)
 
@@ -230,10 +235,27 @@ class GeoTest(unittest.TestCase):
 class CommandTest(unittest.IsolatedAsyncioTestCase):
     async def test_bonus_command_fetches_fresh_data(self):
         update = SimpleNamespace(message=SimpleNamespace(reply_text=AsyncMock()))
-        with patch.object(bot, "get_cached_or_fetch", return_value=response(HOME)) as fetch:
-            await bot.bonus_command(update, None)
+        stored_geo = {"lat": 55.7558, "lon": 37.6176}
+        context = SimpleNamespace(user_data={"geo": stored_geo})
+        routes = {"Грекова": geocode.RouteInfo(16.8, 24), "Ореховый бульвар": geocode.RouteInfo(22.1, 30)}
+        active_day = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        with (
+            patch.object(bot, "get_cached_or_fetch", return_value=response(HOME)) as fetch,
+            patch.object(bot, "fetch_track_routes", return_value=routes) as fetch_routes,
+            patch.object(bot, "bonus_message", side_effect=lambda html, **kwargs: bonus_message(html, active_day, **kwargs)),
+        ):
+            await bot.bonus_command(update, context)
             fetch.assert_called_once_with(bot.START_URL, 0)
-        update.message.reply_text.assert_awaited_once()
+            fetch_routes.assert_called_once_with(geocode.GeoPoint(**stored_geo), list(routes))
+        reply = update.message.reply_text.await_args.args[0]
+        self.assertIn("Грекова — 16.8 км · 🚗 24 мин", reply)
+        self.assertIn("Ореховый бульвар — 22.1 км · 🚗 30 мин", reply)
+
+    def test_bonus_routes_report_missing_driving_time(self):
+        with patch.object(bot, "fetch_track_routes", return_value={"Грекова": geocode.RouteInfo(14.7)}):
+            labels, note = bot.bonus_route_details(["Грекова"], {"lat": 55.75, "lon": 37.62})
+        self.assertIn("по прямой", labels["Грекова"])
+        self.assertIn("время на машине сейчас недоступно", note)
 
     async def test_bonus_command_handles_unavailable_source(self):
         update = SimpleNamespace(message=SimpleNamespace(reply_text=AsyncMock()))

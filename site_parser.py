@@ -129,7 +129,7 @@ def parse_bonus_locations(soup):
     return [(name, link) for _, name, link in sorted(found)] or None
 
 
-def bonus_message(html, now=None):
+def bonus_message(html, now=None, *, describe_routes=None):
     """Format the live homepage information for the competition's Moscow date."""
     today = (now or datetime.now(MOSCOW)).astimezone(MOSCOW).date()
     soup = BeautifulSoup(html, "html.parser")
@@ -147,8 +147,12 @@ def bonus_message(html, now=None):
         return header + "\nНа сайте указано, что бонусных площадок нет." + source
     if days is None:
         header += "\n⚠️ Не удалось подтвердить расписание на сегодня. Ниже текущий список сайта."
+    route_labels, route_note = describe_routes([name for name, _ in bonuses]) if describe_routes else ({}, "")
     lines = [header, ""]
     for number, (name, link) in enumerate(bonuses, 1):
-        lines.append(f"{number}. {name}\n{link}")
+        details = f" — {route_labels[name]}" if name in route_labels else ""
+        lines.append(f"{number}. {name}{details}\n{link}")
+    if route_note:
+        lines.append(f"\n{route_note}")
     lines.append("\nСписок опубликован на сайте; статус площадок может измениться.")
     return "\n".join(lines) + source

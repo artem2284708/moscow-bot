@@ -42,8 +42,9 @@ def check_site():
         page = fetch_leaderboard_page(link)
         rows = leaderboard_rows(page)
         parsed = sum(parse_racetime_row(row) is not None for row in rows)
-        if rows and not parsed:
-            print(f"ERROR: {name}: no valid parsed rows from {len(rows)} rows", file=sys.stderr)
+        unbadged_rows = sum(row.select_one("span.badge") is None for row in rows)
+        if unbadged_rows and not parsed:
+            print(f"ERROR: {name}: no valid parsed laps from {unbadged_rows} unbadged rows", file=sys.stderr)
             return 1
         print(f"{name}: {parsed} valid laps, {get_max_pages(page)} page(s)")
         if get_max_pages(page) > 1:

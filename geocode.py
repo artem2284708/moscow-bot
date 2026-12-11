@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from telegram.helpers import escape_markdown
 
-import requests
+from http_client import create_https_session
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,10 @@ VENUE_ADDRESSES = {
 }
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_TABLE_URL = "https://router.project-osrm.org/table/v1/driving"
-GEOCODE_SESSION = requests.Session()
+GEOCODE_SESSION = create_https_session(
+    "https://nominatim.openstreetmap.org/",
+    "https://router.project-osrm.org/",
+)
 GEOCODE_SESSION.headers.update({"User-Agent": "moscow_bot/1.0"})
 ROUTE_CACHE_TTL = 300
 _route_cache: Dict[tuple, Tuple[datetime, Dict[str, "RouteInfo"]]] = {}

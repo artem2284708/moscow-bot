@@ -1,22 +1,24 @@
 import asyncio
 import logging
 import math
-import ssl
 import time
 import os
 import sys
 from typing import Dict, Any, Optional, Tuple, List
 from datetime import datetime
+from pathlib import Path
 
 import requests
 import numpy as np
 from bs4 import BeautifulSoup
-from requests.adapters import HTTPAdapter
-from truststore import SSLContext
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Location, LinkPreviewOptions
 from telegram.helpers import escape_markdown
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes, Defaults
+from telegram.ext import (
+    Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults, MessageHandler,
+    PersistenceInput, PicklePersistence, filters,
+)
 
+from http_client import create_https_session
 from site_parser import BASE_URL, RESULTS_HOST, bonus_message, normalize, parse_result_links, with_page
 
 from geocode import (
@@ -54,6 +56,7 @@ load_env_file()
 # Конфигурация
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 START_URL = BASE_URL
+LOCAL_DATA_DIR = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share") / "moscow-bot"
 
 # Хранилище состояний пользователей с временем создания
 user_states: Dict[int, Dict[str, Any]] = {}
@@ -62,23 +65,7 @@ user_states: Dict[int, Dict[str, Any]] = {}
 cache = {}
 cache_ttl = 300  # 5 минут
 
-class SystemTrustAdapter(HTTPAdapter):
-    """Verify MoscowSim HTTPS using the OS trust store by default."""
-
-    def __init__(self):
-        self.ssl_context = SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        super().__init__()
-
-    def build_connection_pool_key_attributes(self, request, verify, cert=None):
-        host, tls = super().build_connection_pool_key_attributes(request, verify, cert)
-        if verify is True:
-            tls["ssl_context"] = self.ssl_context
-        return host, tls
-
-
-session = requests.Session()
-session.mount(BASE_URL, SystemTrustAdapter())
-session.mount(f"https://{RESULTS_HOST}/", SystemTrustAdapter())
+session = create_https_session(BASE_URL, f"https://{RESULTS_HOST}/")
 session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -128,19 +115,13 @@ def time_to_seconds(t: str) -> float:
 
 
 def parse_racetime_row(tr) -> Optional[Dict[str, Any]]:
-    """Parse valid laps; class badges in the pilot cell are not penalties."""
+    """Parse valid laps for pilots without badges."""
+    if tr.select_one("span.badge"):
+        return None
     # The desktop table gives the rank cell the racetime class as well.
     cells = tr.select("td.racetime:not(.first)")
     if len(cells) != 4:
         return None
-    # Preserve exclusion of non-class status/penalty badges; category markers
-    # (now shown alongside names on the current overall board) are valid.
-    class_badges = {"про", "pro", "мастерс", "masters", "практик", "женский зачет"}
-    for badge in tr.select("span.badge"):
-        if any(cell in badge.parents for cell in cells):
-            return None
-        if normalize(badge.get_text(" ", strip=True)) not in class_badges:
-            return None
     sector_texts = [cell.get_text(strip=True) for cell in cells[:3]]
     lap_text = cells[-1].get_text(strip=True)
     lap_sec = time_to_seconds(lap_text)
@@ -218,10 +199,7 @@ def find_users_by_last_name(last_name: str, base_url: str) -> list:
             name_cell = tr.select_one("td.first.nowrap")
             if not name_cell:
                 continue
-            full_name = " ".join(
-                text.strip() for text in name_cell.find_all(string=True)
-                if text.strip() and not text.find_parent(class_="badge")
-            )
+            full_name = name_cell.get_text(" ", strip=True)
             if not normalize(full_name).startswith(last_name):
                 continue
             entry = parse_racetime_row(tr)
@@ -445,7 +423,7 @@ def format_stats_message(
 
     if overall_stats and overall_stats.get("position"):
         faster = overall_stats["faster_count"]
-        message += f"📈 Быстрее вас: *{faster}* (все классы)\n\n"
+        message += f"📈 Быстрее вас: *{faster}* (зачёт без плашек)\n\n"
 
     geo_point = resolve_user_geo(user_geo)
     track_names = list(recommendations.keys())
@@ -454,13 +432,16 @@ def format_stats_message(
         routes_by_track = fetch_track_routes(geo_point, track_names)
         nearest = nearest_tracks(geo_point, track_names, limit=3)
         if nearest:
-            message += "📍 *БЛИЖАЙШИЕ ЛОКАЦИИ (НА МАШИНЕ)*\n"
+            message += "📍 *БЛИЖАЙШИЕ ЛОКАЦИИ*\n"
             for i, (track, route) in enumerate(nearest, 1):
                 track_short = format_track_name_link(track, geo_point, max_len=25)
                 message += f"   {i}. {track_short} — *{format_route_label(route)}*\n"
             message += "\n"
-        if len(routes_by_track) < len(track_names):
-            message += f"⚠️ Маршруты рассчитаны для {len(routes_by_track)} из {len(track_names)} локаций.\n\n"
+        driving_count = sum(route.duration_min is not None for route in routes_by_track.values())
+        if driving_count < len(track_names):
+            message += f"⚠️ Время на машине доступно для {driving_count} из {len(track_names)} локаций.\n\n"
+    elif track_names:
+        message += "📍 Для расчёта времени на машине отправьте геопозицию или задайте адрес через /location.\n\n"
 
     message += "────────────────────" + "\n\n"
 
@@ -633,14 +614,26 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📋 Инструкция:\n\n"
         "1. Отправь свою фамилию\n"
         "2. Если найдено несколько пользователей, выбери нужного с помощью кнопок\n"
-        "3. Бот покажет подробную статистику твоих заездов\n\n"
+        "3. Бот покажет статистику зачёта без плашек\n\n"
         "📍 Расстояния до локаций:\n"
         "- /location <адрес> — например: /location метро Кузьминки\n"
         "- или отправь геопозицию через «Поделиться локацией»\n"
-        "- в статистике показывается время в пути на машине\n\n"
+        "- время на машине отображается в статистике и в /bonus\n\n"
         "🎁 /bonus — бонусные площадки на сегодня (по МСК)\n"
         "Также можно использовать /start для повторного приветствия"
     )
+
+def bonus_route_details(track_names, stored_geo):
+    geo_point = resolve_user_geo(stored_geo)
+    if geo_point is None:
+        return {}, "Для расчёта времени на машине отправьте геопозицию или задайте адрес через /location."
+
+    routes = fetch_track_routes(geo_point, track_names)
+    labels = {name: format_route_label(route) for name, route in routes.items()}
+    if any(name not in routes or routes[name].duration_min is None for name in track_names):
+        return labels, "Для некоторых площадок время на машине сейчас недоступно."
+    return labels, ""
+
 
 async def bonus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Fetch published bonuses afresh, even just after the date changes."""
@@ -648,7 +641,12 @@ async def bonus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if resp is None:
         await update.message.reply_text("❌ Не удалось загрузить актуальные бонусные площадки. Попробуйте позже.")
         return
-    await update.message.reply_text(bonus_message(resp.text), link_preview_options=NO_LINK_PREVIEW)
+    stored_geo = context.user_data.get("geo")
+    message = await asyncio.to_thread(
+        bonus_message, resp.text,
+        describe_routes=lambda names: bonus_route_details(names, stored_geo),
+    )
+    await update.message.reply_text(message, link_preview_options=NO_LINK_PREVIEW)
 
 
 def save_user_geo(context: ContextTypes.DEFAULT_TYPE, lat: float, lon: float, label: Optional[str] = None) -> None:
@@ -676,7 +674,7 @@ async def location_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await searching_msg.edit_text(
         f"✅ Локация сохранена.\n"
         f"📍 {point.label}\n\n"
-        f"Теперь в статистике будут показаны расстояния и время в пути на машине."
+        f"Теперь время на машине будет показано в статистике и в /bonus."
     )
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -684,7 +682,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
     location: Location = update.message.location
     save_user_geo(context, location.latitude, location.longitude, "Telegram")
     await update.message.reply_text(
-        "✅ Геопозиция сохранена. Расстояния и время в пути на машине появятся в статистике."
+        "✅ Геопозиция сохранена. Время на машине появится в статистике и в /bonus."
     )
 
 async def handle_last_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -711,7 +709,7 @@ async def handle_last_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     
     if not users:
-        await searching_msg.edit_text(f"❌ Пользователь с фамилией '{last_name}' не найден.")
+        await searching_msg.edit_text(f"❌ В зачёте без плашек пилот с фамилией «{last_name}» не найден.")
         return
     
     await searching_msg.delete()
@@ -920,11 +918,17 @@ def main():
     if not BOT_TOKEN:
         logger.error("BOT_TOKEN environment variable is not set")
         sys.exit(1)
-    # Create Application
+    LOCAL_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    persistence = PicklePersistence(
+        LOCAL_DATA_DIR / "user-data.pickle",
+        store_data=PersistenceInput(bot_data=False, chat_data=False, callback_data=False),
+        update_interval=5,
+    )
     application = (
         Application.builder()
         .token(BOT_TOKEN)
         .defaults(Defaults(link_preview_options=NO_LINK_PREVIEW))
+        .persistence(persistence)
         .build()
     )
 
