@@ -19,7 +19,9 @@ from telegram.ext import (
 )
 
 from http_client import create_https_session
-from site_parser import BASE_URL, RESULTS_HOST, bonus_message, bonus_schedule, normalize, parse_result_links, with_page
+from site_parser import (
+    BASE_URL, RESULTS_HOST, bonus_message, bonus_schedule, normalize, parse_result_links, resolve_venue_links, with_page,
+)
 
 from geocode import (
     fetch_track_routes,
@@ -140,7 +142,11 @@ def get_links():
     resp = get_cached_or_fetch(START_URL)
     if resp is None:
         return [], []
-    return parse_result_links(BeautifulSoup(resp.text, "html.parser"))
+    try:
+        return get_homepage_results(BeautifulSoup(resp.text, "html.parser"))
+    except SourceUnavailableError as error:
+        logger.warning("%s", error)
+        return [], []
 
 
 def get_max_pages(soup):
@@ -184,6 +190,16 @@ def fetch_leaderboard_page(url):
     if rows and not any(len(row.select("td.racetime:not(.first)")) == 4 for row in rows):
         raise SourceUnavailableError(f"Изменилась структура результатов: {url}")
     return soup
+
+
+def get_homepage_results(soup):
+    links, names = parse_result_links(soup)
+    if not names:
+        return links, names
+    try:
+        return resolve_venue_links(links, names, fetch_leaderboard_page(links[0])), names
+    except ValueError as error:
+        raise SourceUnavailableError(str(error)) from error
 
 
 def find_users_by_last_name(last_name: str, base_url: str) -> list:
@@ -533,36 +549,30 @@ def format_stats_message(
     tracks_with_avg = []
     for track, data in recommendations.items():
         top_times = data.get("top_times", [])
-        if len(top_times) < 3:
-            continue
-            
-        top_sec = [time_to_seconds(t) for t in top_times]
-        avg_time_sec = np.mean(top_sec)
-        avg_time_str = f"{int(avg_time_sec//60)}:{avg_time_sec%60:05.3f}"
+        avg_sec = np.mean([time_to_seconds(t) for t in top_times[:3]]) if len(top_times) >= 3 else None
+        tracks_with_avg.append((track, data, avg_sec))
 
-        tracks_with_avg.append({
-            'track': track,
-            'top_times': top_times,
-            'avg_sec': avg_time_sec,
-            'avg_str': avg_time_str
-        })
+    tracks_sorted = sorted(
+        tracks_with_avg, key=lambda item: item[2] if item[2] is not None else -math.inf, reverse=True,
+    )
 
-    tracks_sorted = sorted(tracks_with_avg, key=lambda x: x['avg_sec'], reverse=True)
-
-    for item in tracks_sorted:
-        track = item['track']
-        track_name_short = format_track_name_link(track, geo_point, max_len=28)
-        top_times = item['top_times']
-        avg_str = item['avg_str']
-        track_data = recommendations.get(track, {})
-        faster_count = track_data.get("faster_count")
+    for track, data, avg_sec in tracks_sorted:
+        track_link = format_track_name_link(track, geo_point)
+        top_times = data.get("top_times", [])
+        faster_count = data.get("faster_count")
         
-        message += f"📍 {track_name_short}\n"
+        message += f"📍 {track_link}\n"
         if track in routes_by_track:
             message += f"   🗺 До локации: *{format_route_label(routes_by_track[track])}*\n"
-        message += f"   ⏰ {', '.join([f'`{t}`' for t in top_times[:3]])}\n"
-        message += f"   📊 Среднее время подиума: `{avg_str}`\n"
-        message += f"   🏎 Быстрее вас: *{faster_count}* \n\n"
+        if top_times:
+            message += f"   ⏰ {', '.join(f'`{t}`' for t in top_times[:3])}\n"
+            if avg_sec is not None:
+                message += f"   📊 Среднее время подиума: `{int(avg_sec//60)}:{avg_sec%60:05.3f}`\n"
+            if faster_count is not None:
+                message += f"   🏎 Быстрее вас: *{faster_count}*\n"
+        else:
+            message += "   ⏰ Пока нет результатов в зачёте без плашек.\n"
+        message += "\n"
     
     return split_message(message)
 
@@ -670,6 +680,20 @@ def bonus_route_details(track_names, stored_geo):
     return labels, ""
 
 
+def make_bonus_reply(html, stored_geo):
+    soup = BeautifulSoup(html, "html.parser")
+    try:
+        result_links = get_homepage_results(soup)
+    except SourceUnavailableError as error:
+        logger.warning("%s", error)
+        links, names = parse_result_links(soup)
+        result_links = [""] * len(links), names
+    return bonus_message(
+        html, result_links=result_links,
+        describe_routes=lambda names: bonus_route_details(names, stored_geo),
+    )
+
+
 async def bonus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Fetch published bonuses afresh, even just after the date changes."""
     resp = await asyncio.to_thread(get_cached_or_fetch, START_URL, 0)
@@ -677,10 +701,7 @@ async def bonus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Не удалось загрузить актуальные бонусные площадки. Попробуйте позже.")
         return
     stored_geo = context.user_data.get("geo")
-    message = await asyncio.to_thread(
-        bonus_message, resp.text,
-        describe_routes=lambda names: bonus_route_details(names, stored_geo),
-    )
+    message = await asyncio.to_thread(make_bonus_reply, resp.text, stored_geo)
     await update.message.reply_text(message, link_preview_options=NO_LINK_PREVIEW)
 
 

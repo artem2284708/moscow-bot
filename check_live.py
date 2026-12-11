@@ -8,11 +8,12 @@ from moscowsim import (
     SourceUnavailableError,
     fetch_leaderboard_page,
     get_cached_or_fetch,
+    get_homepage_results,
     get_max_pages,
     leaderboard_rows,
     parse_racetime_row,
 )
-from site_parser import bonus_message, parse_bonus_locations, parse_result_links, with_page
+from site_parser import bonus_message, parse_bonus_locations, with_page
 
 
 def main():
@@ -29,13 +30,13 @@ def check_site():
         print("ERROR: homepage unavailable", file=sys.stderr)
         return 1
     soup = BeautifulSoup(response.text, "html.parser")
-    links, names = parse_result_links(soup)
+    links, names = get_homepage_results(soup)
     if not links or not names:
         print("ERROR: current leaderboard links not found", file=sys.stderr)
         return 1
     print(f"Locations: {len(names)}")
-    print(bonus_message(response.text))
-    if parse_bonus_locations(soup) is None:
+    print(bonus_message(response.text, result_links=(links, names)))
+    if parse_bonus_locations(soup, (links, names)) is None:
         print("ERROR: bonus block not recognized", file=sys.stderr)
         return 1
     for name, link in zip(["Общие результаты", *names], links):

@@ -15,11 +15,15 @@ def normalize(text):
     return " ".join(text.casefold().replace("ё", "е").split())
 
 
+def with_query_value(url, key, value):
+    parts = urlsplit(url)
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != key]
+    return urlunsplit(parts._replace(query=urlencode(params + [(key, str(value))]), fragment=""))
+
+
 def with_page(url, page):
     """Replace (not append) the page parameter, preserving the other filters."""
-    parts = urlsplit(url)
-    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "page"]
-    return urlunsplit(parts._replace(query=urlencode(params + [("page", str(page))]), fragment=""))
+    return with_query_value(url, "page", page)
 
 
 def parse_result_links(soup):
@@ -40,7 +44,7 @@ def parse_result_links(soup):
         # The homepage can publish HTTP and relative links. The results app uses HTTPS on www.
         result_url = with_page(parts._replace(scheme="https", netloc=RESULTS_HOST).geturl(), 1)
         if params.get("club"):
-            candidates.append((name, result_url, parts.path, params.get("id"), params["club"]))
+            candidates.append((name, result_url, parts.path, params.get("id")))
         elif normalize(name) == "общие результаты":
             overall = (name, result_url, parts.path, params.get("id"))
         elif not overall and ("результат" in normalize(name) or "общий" in normalize(name)):
@@ -50,13 +54,51 @@ def parse_result_links(soup):
         return [], []
     links, names = [overall[1]], []
     seen = set()
-    for name, url, path, stage, club in candidates:
-        if (path, stage) != overall[2:] or club in seen:
+    for name, url, path, stage in candidates:
+        key = normalize(name)
+        if (path, stage) != overall[2:] or key in seen:
             continue
-        seen.add(club)
+        seen.add(key)
         links.append(url)
         names.append(name)
     return links, names
+
+
+VENUE_NAME_ALIASES = {
+    "музей заповедник коломенское": "гмз коломенское",
+    "сквер гольяново": "гольяново",
+    "мичуриский олимпийская деревня": "мичуринский",
+    "мичуринский олимпийская деревня": "мичуринский",
+    "соколово мещерская юровская": "соколово мещерская",
+}
+
+
+def venue_key(name):
+    key = re.sub(r"\W+", " ", normalize(name)).strip()
+    return VENUE_NAME_ALIASES.get(key, key)
+
+
+def resolve_venue_links(links, names, leaderboard):
+    """Use the results selector when homepage club IDs disagree with it."""
+    selector = leaderboard.select_one("select#id_club")
+    if selector is None:
+        return links
+
+    club_ids = {}
+    for option in selector.select("option[value]"):
+        club = re.fullmatch(r"club:(\d+)", option["value"])
+        if club:
+            club_ids[venue_key(option.get_text(" ", strip=True))] = club[1]
+    if not club_ids:
+        return links
+
+    missing = [name for name in names if venue_key(name) not in club_ids]
+    if missing:
+        raise ValueError(f"В таблице результатов не найдены площадки: {', '.join(missing)}")
+    return [links[0], *(
+        with_query_value(link, "club", club_ids[venue_key(name)])
+        for name, link in zip(names, links[1:])
+    )]
 
 
 MONTHS = dict(zip(
@@ -88,7 +130,7 @@ def competition_days(soup):
     return days or None
 
 
-def parse_bonus_locations(soup):
+def parse_bonus_locations(soup, result_links=None):
     """Extract venue names ONLY from the bonus block, matching current result cards.
 
     The Tilda block may use plain text, links or nested spans/strong tags.
@@ -114,7 +156,7 @@ def parse_bonus_locations(soup):
     block = remainder[:boundary.start()]
     if re.search(r"\b(?:нет|отсутствуют|не\s+предусмотрены)\b", block):
         return []
-    links, names = parse_result_links(soup)
+    links, names = parse_result_links(soup) if result_links is None else result_links
     found = []
     unmatched = block
     for name, link in zip(names, links[1:]):
@@ -129,18 +171,18 @@ def parse_bonus_locations(soup):
     return [(name, link) for _, name, link in sorted(found)] or None
 
 
-def bonus_schedule(html, now=None):
+def bonus_schedule(html, now=None, *, result_links=None):
     """Return the Moscow date, the published calendar and applicable bonus venues."""
     today = (now or datetime.now(MOSCOW)).astimezone(MOSCOW).date()
     soup = BeautifulSoup(html, "html.parser")
     days = competition_days(soup)
-    venues = [] if days is not None and today not in days else parse_bonus_locations(soup)
+    venues = [] if days is not None and today not in days else parse_bonus_locations(soup, result_links)
     return today, days, venues
 
 
-def bonus_message(html, now=None, *, describe_routes=None):
+def bonus_message(html, now=None, *, describe_routes=None, result_links=None):
     """Format the live homepage information for the competition's Moscow date."""
-    today, days, bonuses = bonus_schedule(html, now)
+    today, days, bonuses = bonus_schedule(html, now, result_links=result_links)
     header = f"🎁 Бонусные площадки — {today:%d.%m.%Y} (МСК)"
     source = f"\n\nИсточник: {BASE_URL}"
     if days is not None and today not in days:
@@ -157,7 +199,9 @@ def bonus_message(html, now=None, *, describe_routes=None):
     lines = [header, ""]
     for number, (name, link) in enumerate(bonuses, 1):
         details = f" — {route_labels[name]}" if name in route_labels else ""
-        lines.append(f"{number}. {name}{details}\n{link}")
+        lines.append(f"{number}. {name}{details}")
+        if link:
+            lines.append(link)
     if route_note:
         lines.append(f"\n{route_note}")
     lines.append("\nСписок опубликован на сайте; статус площадок может измениться.")

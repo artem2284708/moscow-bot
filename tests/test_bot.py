@@ -10,7 +10,10 @@ from bs4 import BeautifulSoup
 
 import geocode
 import moscowsim as bot
-from site_parser import bonus_message, bonus_schedule, competition_days, parse_bonus_locations, parse_result_links, with_page
+from site_parser import (
+    bonus_message, bonus_schedule, competition_days, parse_bonus_locations, parse_result_links, resolve_venue_links,
+    with_page,
+)
 
 # Reproduces the observed page's headings, links and calendar, not downloaded HTML.
 HOME = """<html>
@@ -48,6 +51,11 @@ def leaderboard(*rows, page_count=1):
     return '<select id="id_results_paginator">' + options + '</select><table><tr><th>Пилот</th><th>Лучший круг</th></tr>' + "".join(rows) + "</table>"
 
 
+def venue_selector(options):
+    entries = "".join(f'<option value="club:{club}">{name}</option>' for club, name in options)
+    return BeautifulSoup('<select id="id_club"><option value="tier:1">ПРО</option>' + entries + '</select>', "html.parser")
+
+
 class SiteParserTest(unittest.TestCase):
     def test_pagination_preserves_filters(self):
         url = with_page("https://www.moscowsim.ru/clubs/106/time-attack?club=11&id=54&page=1&q=&page=1", 2)
@@ -65,6 +73,21 @@ class SiteParserTest(unittest.TestCase):
     def test_only_moscowsim_results_links_are_allowed(self):
         source = HOME.replace("http://www.moscowsim.ru/", "http://www.moscowsim.ru@other.example/")
         self.assertEqual(parse_result_links(BeautifulSoup(source, "html.parser")), ([], []))
+
+    def test_leaderboard_venue_ids_override_stale_homepage_ids(self):
+        source = HOME + """
+            <a href="/clubs/106/time-attack?id=54&club=12">Соколово-Мещерская/Юровская</a>
+            <a href="/clubs/106/time-attack?id=54&club=10">Мичуриский, Олимпийская деревня</a>
+        """
+        soup = BeautifulSoup(source, "html.parser")
+        links, names = parse_result_links(soup)
+        board = venue_selector([
+            (11, "Грекова"), (20, "Ореховый бульвар"), (25, "Авиационная"),
+            (6, "Соколово-Мещерская"), (54, "Мичуринский"),
+        ])
+        links = resolve_venue_links(links, names, board)
+        self.assertEqual([parse_qs(urlsplit(url).query)["club"][0] for url in links[1:]], ["11", "20", "25", "6", "54"])
+        self.assertIn("club=20", dict(parse_bonus_locations(soup, (links, names)))["Ореховый бульвар"])
 
     def test_bonus_block_only(self):
         result = parse_bonus_locations(BeautifulSoup(HOME, "html.parser"))
@@ -216,6 +239,19 @@ class LeaderboardTest(unittest.TestCase):
         self.assertIn("🚗 30 мин", bonus_block)
         self.assertIn("Грекова", nearest_block)
 
+    def test_player_report_keeps_venues_without_a_full_podium(self):
+        recommendations = {
+            "Соколово-Мещерская/Юровская": {"top_times": [], "faster_count": 0},
+            "Мичуриский, Олимпийская деревня": {"top_times": ["1:20.000", "1:21.000"], "faster_count": 2},
+        }
+        with patch.object(bot, "get_bonus_report", return_value=([], "Сегодня бонусных площадок нет.")):
+            report = "\n".join(bot.format_stats_message("1:22.000", "Тестов", recommendations, {}))
+        self.assertIn("Соколово-Мещерская/Юровская", report)
+        self.assertIn("Пока нет результатов в зачёте без плашек", report)
+        self.assertIn("Мичуриский, Олимпийская деревня", report)
+        self.assertIn("`1:20.000`, `1:21.000`", report)
+        self.assertNotIn("Среднее время подиума", report)
+
 
 class GeoTest(unittest.TestCase):
     def test_route_cache_key_includes_venues(self):
@@ -264,6 +300,9 @@ class CommandTest(unittest.IsolatedAsyncioTestCase):
         active_day = datetime(2026, 12, 12, tzinfo=timezone.utc)
         with (
             patch.object(bot, "get_cached_or_fetch", return_value=response(HOME)) as fetch,
+            patch.object(bot, "fetch_leaderboard_page", return_value=venue_selector([
+                (11, "Грекова"), (20, "Ореховый бульвар"), (25, "Авиационная"),
+            ])),
             patch.object(bot, "fetch_track_routes", return_value=routes) as fetch_routes,
             patch.object(bot, "bonus_message", side_effect=lambda html, **kwargs: bonus_message(html, active_day, **kwargs)),
         ):
@@ -273,6 +312,7 @@ class CommandTest(unittest.IsolatedAsyncioTestCase):
         reply = update.message.reply_text.await_args.args[0]
         self.assertIn("Грекова — 16.8 км · 🚗 24 мин", reply)
         self.assertIn("Ореховый бульвар — 22.1 км · 🚗 30 мин", reply)
+        self.assertIn("club=20", reply)
 
     def test_bonus_routes_report_missing_driving_time(self):
         with patch.object(bot, "fetch_track_routes", return_value={"Грекова": geocode.RouteInfo(14.7)}):
